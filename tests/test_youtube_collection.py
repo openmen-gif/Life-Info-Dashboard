@@ -2,6 +2,8 @@ import json
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -264,6 +266,9 @@ def test_collection_id_correlates_workers_without_reusing_ids(monkeypatch, colle
         assert any("stage=rss_http" in event for event in events)
         assert any("stage=collection" in event for event in events)
         assert all(query not in event for event in events)
+        [run_id] = run_ids
+        assert any(f"stage=cache error=empty" in event and f"run_id={run_id}" in event
+                   for event in collection_events)
         ids.extend(run_ids)
     assert ids[0] != ids[1]
 
@@ -281,7 +286,7 @@ def test_empty_collection_preserves_other_menu_cache(monkeypatch):
     monkeypatch.setattr(fetcher, "_yt_search_rss", lambda *args, **kwargs: [])
     assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
     assert fetcher.fetch_youtube_search("교통", limit=1) == []
-    assert fetcher._fetch_youtube_cached("날씨", 1, None) == [weather]
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
     assert calls == ["날씨", "교통"]
 
 
@@ -290,7 +295,7 @@ def test_warm_success_is_available_after_cache_loss_and_outage(monkeypatch):
     monkeypatch.setattr(fetcher, "_yt_search_scrape", lambda *args, **kwargs: [weather])
     monkeypatch.setattr(fetcher, "_yt_search_rss", lambda *args, **kwargs: [])
     fetcher.warm_youtube_search("날씨", limit=1, retries=1)
-    fetcher._fetch_youtube_cached.clear("날씨", 1, None)
+    fetcher.fetch_youtube_search.clear()
     monkeypatch.setattr(fetcher, "_yt_search_scrape", lambda *args, **kwargs: [])
     assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
     assert fetcher.get_youtube_stale_age_min("날씨", limit=1) == 0
@@ -312,3 +317,93 @@ def test_economy_official_feeds_return_only_relevant_items(monkeypatch, query, t
     monkeypatch.setattr(fetcher.requests, "get", get)
     items = fetcher._yt_search_rss(query, 12)
     assert [item["vid_id"] for item in items] == ["related"]
+
+
+@pytest.mark.parametrize("old_succeeds", [True, False])
+def test_delayed_warm_cannot_replace_or_hide_newer_click(monkeypatch, old_succeeds):
+    old_started = threading.Event()
+    release_old = threading.Event()
+    calls = []
+    old_video = video("old", "이전 날씨")
+    new_video = video("new", "새 날씨")
+
+    def collect(*args):
+        calls.append(None)
+        if len(calls) == 1:
+            old_started.set()
+            assert release_old.wait(5)
+            return [old_video] if old_succeeds else []
+        return [new_video] if len(calls) == 2 else []
+
+    monkeypatch.setattr(fetcher, "_collect_youtube", collect)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(fetcher.warm_youtube_search, "날씨", 1, None, 1)
+        try:
+            assert old_started.wait(5)
+            fetcher.fetch_youtube_search.clear()
+            assert fetcher.fetch_youtube_search("날씨", limit=1) == [new_video]
+        finally:
+            release_old.set()
+        old.result(timeout=5)
+
+    assert fetcher.get_youtube_stale_age_min("날씨", limit=1) is None
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [new_video]
+    assert len(calls) == 2
+    fetcher.fetch_youtube_search.clear()
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [new_video]
+    assert len(calls) == 3
+
+
+def test_cache_hits_do_not_refresh_last_success_timestamp(monkeypatch):
+    now = 100_000
+    calls = []
+    weather = video("weather", "오늘 날씨")
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    def collect(*args):
+        calls.append(None)
+        return [weather] if len(calls) == 1 else []
+
+    monkeypatch.setattr(fetcher, "_collect_youtube", collect)
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
+    now += 25 * 60
+    fetcher.warm_youtube_search("날씨", limit=1, retries=1)
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
+    assert len(calls) == 1
+    fetcher.fetch_youtube_search.clear()
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
+    assert fetcher.get_youtube_stale_age_min("날씨", limit=1) == 25
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
+    assert len(calls) == 2
+
+
+def test_warm_retry_hits_success_added_during_retry_delay(monkeypatch):
+    retry_waiting = threading.Event()
+    release_retry = threading.Event()
+    calls = []
+    weather = video("fresh", "새 날씨")
+
+    def wait_for_success_delay(seconds):
+        retry_waiting.set()
+        assert release_retry.wait(5)
+
+    def collect(*args):
+        calls.append(None)
+        return [weather] if len(calls) == 2 else []
+
+    monkeypatch.setattr(fetcher, "_yt_time", SimpleNamespace(
+        monotonic=time.monotonic, time=time.time, sleep=wait_for_success_delay,
+    ))
+    monkeypatch.setattr(fetcher, "_collect_youtube", collect)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        warm = pool.submit(fetcher.warm_youtube_search, "날씨", 1, None, 2)
+        try:
+            assert retry_waiting.wait(5)
+            assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
+        finally:
+            release_retry.set()
+        warm.result(timeout=5)
+
+    assert fetcher.get_youtube_stale_age_min("날씨", limit=1) is None
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
+    assert len(calls) == 2

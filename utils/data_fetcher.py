@@ -1394,10 +1394,10 @@ _YT_LOG = _get_logger(__name__)
 _YT_RUN_ID = ContextVar("youtube_collection_run_id", default=None)
 
 
-def _yt_log(stage, error, started, *, status=None, count=0, api_reason=None, rss_counts=None):
+def _yt_log(stage, error, started, *, status=None, count=0, api_reason=None, rss_counts=None, run_id=None):
     # 외부 응답 및 예외 원문에는 쿼리나 인증 정보가 포함될 수 있다.
     fields = []
-    if run_id := _YT_RUN_ID.get():
+    if run_id := run_id or _YT_RUN_ID.get():
         fields.append(f"run_id={run_id}")
     if api_reason is not None:
         fields.append(f"api_reason={api_reason}")
@@ -1881,36 +1881,42 @@ _YT_BUDGET_DEFAULT_SEC = 12.0
 _YT_BUDGET_WARM_SEC = 45.0
 _YT_RSS_RESERVE_SEC = 4.0
 
-# 웜 진행 중 표시 — st.cache_data는 동일 키 동시 호출을 잠금으로 직렬화하므로,
-# 웜(45초)이 계산 중일 때 클릭이 같은 키를 부르면 웜이 끝날 때까지 같이 기다린다.
-# 클릭 경로는 이 플래그를 먼저 확인해 '수집 중' 안내로 즉시 응답해야 한다.
-_YT_INFLIGHT: set = set()
-_YT_INFLIGHT_LOCK = _yt_threading.Lock()
+# 캐시를 수동 갱신할 때 이전 세대의 진행 중 요청 및 쓰기를 분리한다.
+_YT_CACHE_GENERATION = 0
+_YT_STATE_LOCK = _yt_threading.Lock()
+_YT_INFLIGHT: dict = {}
 
 # 마지막 성공 목록(프로세스 메모리) — 수집이 전면 실패하는 시간대에도
 # '빈 화면' 대신 최근 성공분을 보여주기 위한 최후 폴백. {key: (epoch, list)}
 _YT_LAST_GOOD: dict = {}
 
 
+class _YouTubeEmptyCollection(Exception):
+    """빈 결과가 Streamlit의 성공 캐시에 기록되지 않도록 전달한다."""
+
+    def __init__(self, run_id):
+        super().__init__()
+        self.run_id = run_id
+
+
 def get_youtube_stale_age_min(query: str, limit: int = 12,
                               timelimit: str | None = None):
     """현재 표시 목록이 '지난 성공분 폴백'이면 경과 분(int), 아니면 None."""
-    import time as _time
     _key = (query, limit, timelimit)
-    _ts = _YT_EMPTY_COOLDOWN.get(_key)
-    if _ts is None:
-        return None  # 쿨다운 아님 = 정상 경로
-    _good = _YT_LAST_GOOD.get(_key)
+    with _YT_STATE_LOCK:
+        if _key not in _YT_EMPTY_COOLDOWN:
+            return None
+        _good = _YT_LAST_GOOD.get(_key)
     if not _good:
         return None
-    return max(0, int((_time.time() - _good[0]) / 60))
+    return max(0, int((_yt_time.time() - _good[0]) / 60))
 
 
 def is_youtube_warm_inflight(query: str, limit: int = 12,
                              timelimit: str | None = None) -> bool:
     """해당 쿼리의 백그라운드 웜 수집이 진행 중인지 (클릭 경로의 잠금 대기 방지용)."""
-    with _YT_INFLIGHT_LOCK:
-        return (query, limit, timelimit) in _YT_INFLIGHT
+    with _YT_STATE_LOCK:
+        return _YT_INFLIGHT.get((query, limit, timelimit)) == _YT_CACHE_GENERATION
 
 
 def warm_youtube_search(query: str, limit: int = 12, timelimit: str | None = None,
@@ -1919,33 +1925,29 @@ def warm_youtube_search(query: str, limit: int = 12, timelimit: str | None = Non
 
     HF IP 차단은 간헐적이라, 페이지가 열려 있는 동안 성공 창을 잡으면
     캐시(30분)가 채워져 이후 클릭이 즉시 뜬다. 성공 시 쿨다운도 해제한다."""
-    import time as _time
     _key = (query, limit, timelimit)
+    with _YT_STATE_LOCK:
+        generation = _YT_CACHE_GENERATION
     for i in range(retries):
+        with _YT_STATE_LOCK:
+            if generation != _YT_CACHE_GENERATION or _YT_INFLIGHT.get(_key) == generation:
+                return
+            _YT_INFLIGHT[_key] = generation
+        _YT_BUDGET_LOCAL.budget = _YT_BUDGET_WARM_SEC
+        _YT_BUDGET_LOCAL.mark_empty = i == retries - 1
         try:
-            # 웜 경로는 사용자가 기다리지 않으므로 넉넉한 예산으로 수집(성공률 우선).
-            # 진행 중 플래그를 켜서 클릭 경로가 캐시 잠금에 같이 매달리지 않게 한다.
-            with _YT_INFLIGHT_LOCK:
-                _YT_INFLIGHT.add(_key)
-            _YT_BUDGET_LOCAL.budget = _YT_BUDGET_WARM_SEC
-            try:
-                r = _fetch_youtube_cached(query, limit, timelimit)
-                if r:
-                    _YT_LAST_GOOD[_key] = (_time.time(), list(r))
-                    _YT_EMPTY_COOLDOWN.pop(_key, None)
-                    return
-                _fetch_youtube_cached.clear(*_key)
-            finally:
-                _YT_BUDGET_LOCAL.budget = _YT_BUDGET_DEFAULT_SEC
-                with _YT_INFLIGHT_LOCK:
-                    _YT_INFLIGHT.discard(_key)
+            _fetch_youtube_cached(query, limit, timelimit, generation)
+            return
         except Exception:
-            with _YT_INFLIGHT_LOCK:
-                _YT_INFLIGHT.discard(_key)
+            pass
+        finally:
+            _YT_BUDGET_LOCAL.budget = _YT_BUDGET_DEFAULT_SEC
+            _YT_BUDGET_LOCAL.mark_empty = True
+            with _YT_STATE_LOCK:
+                if _YT_INFLIGHT.get(_key) == generation:
+                    _YT_INFLIGHT.pop(_key)
         if i < retries - 1:
-            _time.sleep(interval_sec)
-    # 전 회차 실패 — 쿨다운 마킹(클릭 시 즉시 실패 안내)
-    _YT_EMPTY_COOLDOWN[(query, limit, timelimit)] = _time.monotonic()
+            _yt_time.sleep(interval_sec)
 
 
 def fetch_youtube_search(query: str, limit: int = 12, timelimit: str | None = None) -> list[dict]:
@@ -1955,37 +1957,51 @@ def fetch_youtube_search(query: str, limit: int = 12, timelimit: str | None = No
     - 실패(빈 결과): 캐시 고정 없이 5분 쿨다운 — 쿨다운 중 재호출은 즉시 [] 반환
       (매 클릭 12초 재수집으로 멈춘 듯 보이던 문제 방지), 5분 후 자동 재시도
     """
-    import time as _time
-    started = _time.monotonic()
+    started = _yt_time.monotonic()
     _key = (query, limit, timelimit)
-    _ts = _YT_EMPTY_COOLDOWN.get(_key)
+    with _YT_STATE_LOCK:
+        generation = _YT_CACHE_GENERATION
+        _ts = _YT_EMPTY_COOLDOWN.get(_key)
+        _good = _YT_LAST_GOOD.get(_key)
+        warming = _YT_INFLIGHT.get(_key) == generation
+    if warming:
+        return list(_good[1]) if _good else []
     if _ts is not None and started - _ts < _YT_EMPTY_TTL_SEC:
         # 쿨다운 중 — 지난 성공분이 있으면 빈 화면 대신 그것을 보여준다
-        _good = _YT_LAST_GOOD.get(_key)
         _yt_log("cache", "cooldown_stale" if _good else "cooldown", started,
                 count=len(_good[1]) if _good else 0)
         return list(_good[1]) if _good else []
-    result = _fetch_youtube_cached(query, limit, timelimit)
-    if not result:
-        _YT_EMPTY_COOLDOWN[_key] = _time.monotonic()
-        try:
-            _fetch_youtube_cached.clear(*_key)
-        except Exception:
-            pass
-        _good = _YT_LAST_GOOD.get(_key)
-        _yt_log("cache", "stale" if _good else "empty", started,
-                count=len(_good[1]) if _good else 0)
+    try:
+        return _fetch_youtube_cached(query, limit, timelimit, generation)
+    except _YouTubeEmptyCollection as error:
+        with _YT_STATE_LOCK:
+            _good = _YT_LAST_GOOD.get(_key)
+            cooling = generation == _YT_CACHE_GENERATION and _key in _YT_EMPTY_COOLDOWN
+        category = ("stale" if _good else "empty") if cooling else "superseded"
+        _yt_log("cache", category, started, count=len(_good[1]) if _good else 0, run_id=error.run_id)
         return list(_good[1]) if _good else []
-    _YT_EMPTY_COOLDOWN.pop(_key, None)
-    _YT_LAST_GOOD[_key] = (_time.time(), list(result))
-    return result
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def _fetch_youtube_cached(query: str, limit: int = 12, timelimit: str | None = None) -> list[dict]:
-    token = _YT_RUN_ID.set(uuid4().hex)
+def _fetch_youtube_cached(query: str, limit: int, timelimit: str | None, generation: int) -> list[dict]:
+    key = (query, limit, timelimit)
+    run_id = uuid4().hex
+    token = _YT_RUN_ID.set(run_id)
     try:
-        return _collect_youtube(query, limit, timelimit)
+        videos = _collect_youtube(query, limit, timelimit)
+        # 수집을 실행한 스레드만 캐시 키 잠금을 가진 상태에서 결과를 반영한다.
+        with _YT_STATE_LOCK:
+            if generation == _YT_CACHE_GENERATION:
+                if videos:
+                    _YT_LAST_GOOD[key] = (_yt_time.time(), list(videos))
+                    _YT_EMPTY_COOLDOWN.pop(key, None)
+                elif getattr(_YT_BUDGET_LOCAL, "mark_empty", True):
+                    _YT_EMPTY_COOLDOWN[key] = _yt_time.monotonic()
+            elif videos and (newer := _YT_LAST_GOOD.get(key)):
+                return list(newer[1])
+        if not videos:
+            raise _YouTubeEmptyCollection(run_id)
+        return videos
     finally:
         _YT_RUN_ID.reset(token)
 
@@ -2085,8 +2101,11 @@ def _collect_youtube(query: str, limit: int, timelimit: str | None) -> list[dict
 # 여러 페이지의 '데이터 갱신' 버튼이 fetch_youtube_search.clear() 를 호출한다.
 # 실제 캐시 clear + 빈 결과 쿨다운 해제를 함께 수행해야 수동 갱신이 즉시 재시도된다.
 def _yt_clear_all():
-    _YT_EMPTY_COOLDOWN.clear()
-    _fetch_youtube_cached.clear()
+    global _YT_CACHE_GENERATION
+    with _YT_STATE_LOCK:
+        _YT_CACHE_GENERATION += 1
+        _YT_EMPTY_COOLDOWN.clear()
+        _fetch_youtube_cached.clear()
 
 
 fetch_youtube_search.clear = _yt_clear_all
