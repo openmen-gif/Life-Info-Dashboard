@@ -1383,8 +1383,21 @@ def build_trend_for_query(query: str, symbol: str = "069500.KS"):
     return dates, values, period
 
 
-# ── YouTube 검색: YouTube 페이지 파싱 → RSS → DDG (3단계) ─────────────────
+# ── YouTube 검색: Data API → 검색 페이지 → 채널 RSS → DDG ────────────────
 import json as _json
+import time as _yt_time
+from streamlit.logger import get_logger as _get_logger
+
+_YT_LOG = _get_logger(__name__)
+
+
+def _yt_log(stage, error, started, *, status=None, count=0):
+    # 외부 응답 및 예외 원문에는 쿼리나 인증 정보가 포함될 수 있다.
+    _YT_LOG.info(
+        "video_collection stage=%s error=%s http_status=%s elapsed_ms=%.0f count=%d",
+        stage, error, status, (_yt_time.monotonic() - started) * 1000, count,
+    )
+
 
 def _yt_parse_item(vid_id: str, title: str, uploader: str, pub_str: str,
                    view_count, duration_str: str, desc: str) -> dict:
@@ -1410,47 +1423,25 @@ def _yt_search_scrape(query: str, limit: int, sort_by_date: bool = False) -> lis
         sort_by_date: True → sort by upload date (sp=CAI%3D)
     """
     import urllib.parse
-    import random
+    started = _yt_time.monotonic()
     # sp=CAI%3D means sort by upload date on YouTube
     sp = "&sp=CAI%3D" if sort_by_date else ""
     youtube_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(query)}{sp}"
-    
-    # ── [차단 우회] 한국 가정용 IP 스푸핑 헤더 생성 ──
-    random_ip = f"211.234.{random.randint(1, 254)}.{random.randint(1, 254)}"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-        "X-Forwarded-For": random_ip,
-        "Client-IP": random_ip,
     }
-    
-    resp = None
-    # 1단계: X-Forwarded-For 우회 헤더로 직접 수집 시도
+
     try:
         resp = requests.get(youtube_url, headers=headers, timeout=10)
-    except Exception:
-        pass
-
-    # 2단계: 직접 수집이 차단(429/403 등)되었거나 실패 시, 공개 CORS 프록시를 폴백 경유
-    if not resp or resp.status_code != 200:
-        # allorigins.win, corsproxy.io 등 무료 공개 프록시 목록 순회
-        proxies = [
-            lambda u: f"https://api.allorigins.win/raw?url={urllib.parse.quote(u)}",
-            lambda u: f"https://corsproxy.io/?{urllib.parse.quote(u)}",
-        ]
-        for p_func in proxies:
-            try:
-                proxy_url = p_func(youtube_url)
-                # 프록시 서버 경유 시에는 standard 헤더만 사용
-                p_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-                pr = requests.get(proxy_url, headers=p_headers, timeout=12)
-                if pr.status_code == 200 and "ytInitialData" in pr.text:
-                    resp = pr
-                    break
-            except Exception:
-                continue
-
-    if not resp or resp.status_code != 200:
+    except requests.Timeout:
+        _yt_log("html_http", "request_timeout", started)
+        return []
+    except requests.RequestException:
+        _yt_log("html_http", "request_error", started)
+        return []
+    if resp.status_code != 200:
+        _yt_log("html_http", "http_error", started, status=resp.status_code)
         return []
 
     # ytInitialData JSON 추출
@@ -1463,11 +1454,13 @@ def _yt_search_scrape(query: str, limit: int, sort_by_date: bool = False) -> lis
         # 방법2: window["ytInitialData"] = {...};
         match = re.search(r'window\["ytInitialData"\]\s*=\s*(\{.+?\});\s*</script>', text, re.DOTALL)
     if not match:
+        _yt_log("html_http", "missing_marker", started, status=resp.status_code)
         return []
 
     try:
         data = _json.loads(match.group(1))
-    except Exception:
+    except _json.JSONDecodeError:
+        _yt_log("html_http", "invalid_json", started, status=resp.status_code)
         return []
 
     # JSON 구조 탐색: 검색 결과 videoRenderer 추출
@@ -1476,8 +1469,11 @@ def _yt_search_scrape(query: str, limit: int, sort_by_date: bool = False) -> lis
                     .get("twoColumnSearchResultsRenderer", {})
                     .get("primaryContents", {})
                     .get("sectionListRenderer", {})
-                    .get("contents", []))
-    except Exception:
+                    .get("contents"))
+    except AttributeError:
+        contents = None
+    if not isinstance(contents, list):
+        _yt_log("html_http", "unexpected_payload", started, status=resp.status_code)
         return []
 
     for section in contents:
@@ -1520,6 +1516,8 @@ def _yt_search_scrape(query: str, limit: int, sort_by_date: bool = False) -> lis
         if len(items) >= limit:
             break
 
+    _yt_log("html_http", "none" if items else "empty", started,
+            status=resp.status_code, count=len(items))
     return items
 
 
@@ -1553,8 +1551,7 @@ def _yt_relative_to_date(text: str) -> str:
         return ""
 
 
-def _yt_search_rss(query: str, limit: int) -> list[dict]:
-    """Fetch latest videos from YouTube channel RSS feeds matching query keywords."""
+def _yt_rss_channels(query: str) -> list[tuple[str, str]]:
     _YT_CHANNELS = {
         "뉴스": [
             ("UCcQTRi69dsVYHN3exePtZ1A", "KBS News"),
@@ -1583,21 +1580,45 @@ def _yt_search_rss(query: str, limit: int) -> list[dict]:
         "금리": "경제", "유가": "경제", "부동산": "경제", "관세": "경제",
     }
 
-    matched_channels = set()
+    matched_channels = {}
     query_lower = query.lower()
     for kw, cat in _CHANNEL_KEYWORDS.items():
         if kw in query_lower:
             for ch in _YT_CHANNELS.get(cat, []):
-                matched_channels.add(ch)
-    if not matched_channels:
-        return []
+                matched_channels[ch] = None
+    return list(matched_channels)
 
+
+def _yt_search_rss(query: str, limit: int, *, deadline: float | None = None,
+                   channels: list[tuple[str, str]] | None = None) -> list[dict]:
+    """검색어와 일치하는 기존 채널의 공식 RSS에서 영상을 수집한다."""
+    matched_channels = _yt_rss_channels(query) if channels is None else channels
+    if deadline is None:
+        deadline = _yt_time.monotonic() + _YT_BUDGET_WARM_SEC
     items = []
     query_words = set(re.findall(r"[가-힣]{2,}", query))
-    for channel_id, channel_name in matched_channels:
+    for index, (channel_id, channel_name) in enumerate(matched_channels):
+        started = _yt_time.monotonic()
+        remaining = deadline - started
+        if remaining <= 0:
+            break
+        # 한 채널이 느려도 뒤 채널에 요청할 시간을 남긴다.
+        timeout = min(3.0, remaining / (len(matched_channels) - index))
+        feed_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
         try:
-            feed_url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
-            feed = feedparser.parse(feed_url)
+            response = requests.get(feed_url, timeout=timeout)
+        except requests.Timeout:
+            _yt_log("rss_http", "request_timeout", started)
+            continue
+        except requests.RequestException:
+            _yt_log("rss_http", "request_error", started)
+            continue
+        if response.status_code != 200:
+            _yt_log("rss_http", "http_error", started, status=response.status_code)
+            continue
+        count_before = len(items)
+        try:
+            feed = feedparser.parse(response.content)
             for entry in feed.entries[:8]:
                 title = entry.get("title", "")
                 title_words = set(re.findall(r"[가-힣]{2,}", title))
@@ -1616,8 +1637,11 @@ def _yt_search_rss(query: str, limit: int) -> list[dict]:
                     except Exception:
                         pub_str = entry.get("published", "")[:19]
                 items.append(_yt_parse_item(vid_id, title, channel_name, pub_str, "", "", entry.get("summary", "")))
+            error = "invalid_feed" if feed.bozo else "none"
         except Exception:
-            continue
+            error = "invalid_feed"
+        _yt_log("rss_http", error, started, status=response.status_code,
+                count=len(items) - count_before)
 
     items.sort(key=lambda v: v.get("published", ""), reverse=True)
     seen = set()
@@ -1632,6 +1656,7 @@ def _yt_search_ddg(query: str, limit: int, youtube_only: bool = False,
         timelimit: "d" (day), "w" (week), "m" (month), None (all time)
     """
     if not _DDGS:
+        _yt_log("ddg_search", "unavailable", _yt_time.monotonic())
         return []
     results = []
     # 시간 범위를 점진적으로 넓혀가며 검색 (d → w → m → None)
@@ -1646,6 +1671,7 @@ def _yt_search_ddg(query: str, limit: int, youtube_only: bool = False,
         _time_order = [None]
 
     for tl in _time_order:
+        started = _yt_time.monotonic()
         try:
             with _DDGS() as ddgs:
                 kwargs = {"region": "kr-kr", "max_results": limit + 10}
@@ -1655,6 +1681,7 @@ def _yt_search_ddg(query: str, limit: int, youtube_only: bool = False,
             if len(results) >= 3:
                 break
         except Exception:
+            _yt_log("ddg_search", "search_error", started)
             continue
     if not results:
         return []
@@ -1717,12 +1744,10 @@ def _yt_search_ddg(query: str, limit: int, youtube_only: bool = False,
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _yt_search_api(query: str, limit: int = 12, sort_by_date: bool = False) -> list[dict]:
-    """YouTube Data API v3 검색 — 키(HAS_YOUTUBE_API) 있을 때만 동작, 없으면 [].
-
-    HF 등 클라우드에서 유튜브 스크래핑이 차단되므로 영상 검색의 사실상 유일한
-    안정 클라우드 경로. 발급: console.cloud.google.com → YouTube Data API v3.
-    """
+    """YouTube Data API v3가 설정된 경우 영상 목록을 수집한다."""
+    started = _yt_time.monotonic()
     if not HAS_YOUTUBE_API:
+        _yt_log("api_http", "unavailable", started)
         return []
     try:
         r = requests.get(
@@ -1739,9 +1764,24 @@ def _yt_search_api(query: str, limit: int = 12, sort_by_date: bool = False) -> l
             },
             timeout=8,
         )
-        r.raise_for_status()
+    except requests.Timeout:
+        _yt_log("api_http", "request_timeout", started)
+        return []
+    except requests.RequestException:
+        _yt_log("api_http", "request_error", started)
+        return []
+    if r.status_code >= 400:
+        _yt_log("api_http", "http_error", started, status=r.status_code)
+        return []
+
+    try:
+        payload = r.json()
+    except ValueError:
+        _yt_log("api_http", "invalid_json", started, status=r.status_code)
+        return []
+    try:
         items = []
-        for it in r.json().get("items", []):
+        for it in payload.get("items", []):
             vid = (it.get("id") or {}).get("videoId", "")
             if not vid:
                 continue
@@ -1758,9 +1798,12 @@ def _yt_search_api(query: str, limit: int = 12, sort_by_date: bool = False) -> l
                 "published": sn.get("publishedAt", ""),
                 "description": _strip_html(sn.get("description", "") or "")[:150],
             })
-        return items
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
+        _yt_log("api_http", "unexpected_payload", started, status=r.status_code)
         return []
+    _yt_log("api_http", "none" if items else "empty", started,
+            status=r.status_code, count=len(items))
+    return items
 
 
 # 빈 결과 쿨다운 — 수집이 전부 실패하는 환경(HF IP 차단)에서 프리페치·클릭이
@@ -1776,6 +1819,7 @@ import threading as _yt_threading
 _YT_BUDGET_LOCAL = _yt_threading.local()
 _YT_BUDGET_DEFAULT_SEC = 12.0
 _YT_BUDGET_WARM_SEC = 45.0
+_YT_RSS_RESERVE_SEC = 4.0
 
 # 웜 진행 중 표시 — st.cache_data는 동일 키 동시 호출을 잠금으로 직렬화하므로,
 # 웜(45초)이 계산 중일 때 클릭이 같은 키를 부르면 웜이 끝날 때까지 같이 기다린다.
@@ -1851,11 +1895,14 @@ def fetch_youtube_search(query: str, limit: int = 12, timelimit: str | None = No
       (매 클릭 12초 재수집으로 멈춘 듯 보이던 문제 방지), 5분 후 자동 재시도
     """
     import time as _time
+    started = _time.monotonic()
     _key = (query, limit, timelimit)
     _ts = _YT_EMPTY_COOLDOWN.get(_key)
-    if _ts is not None and _time.monotonic() - _ts < _YT_EMPTY_TTL_SEC:
+    if _ts is not None and started - _ts < _YT_EMPTY_TTL_SEC:
         # 쿨다운 중 — 지난 성공분이 있으면 빈 화면 대신 그것을 보여준다
         _good = _YT_LAST_GOOD.get(_key)
+        _yt_log("cache", "cooldown_stale" if _good else "cooldown", started,
+                count=len(_good[1]) if _good else 0)
         return list(_good[1]) if _good else []
     result = _fetch_youtube_cached(query, limit, timelimit)
     if not result:
@@ -1865,6 +1912,8 @@ def fetch_youtube_search(query: str, limit: int = 12, timelimit: str | None = No
         except Exception:
             pass
         _good = _YT_LAST_GOOD.get(_key)
+        _yt_log("cache", "stale" if _good else "empty", started,
+                count=len(_good[1]) if _good else 0)
         return list(_good[1]) if _good else []
     _YT_EMPTY_COOLDOWN.pop(_key, None)
     _YT_LAST_GOOD[_key] = (_time.time(), list(result))
@@ -1883,33 +1932,34 @@ def _fetch_youtube_cached(query: str, limit: int = 12, timelimit: str | None = N
     all_items = []
     existing_ids = set()
 
-    # 총 시간 예산 — HF 등 차단 환경에서 백엔드 순회가 30초+ 늘어지는 것을 방지.
-    # 예산 초과 시 남은 단계를 건너뛰고 지금까지 모인 결과로 즉시 응답한다.
-    import time as _time
-    from concurrent.futures import ThreadPoolExecutor as _StageTPE
-    _t0 = _time.monotonic()
-    # 경로별 예산: 클릭(기본 12초) vs 백그라운드 웜(45초 — 스레드 로컬로 상향)
-    _BUDGET_SEC = getattr(_YT_BUDGET_LOCAL, "budget", _YT_BUDGET_DEFAULT_SEC)
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
-    def _over_budget() -> bool:
-        return _time.monotonic() - _t0 > _BUDGET_SEC
+    started = _yt_time.monotonic()
+    budget = getattr(_YT_BUDGET_LOCAL, "budget", _YT_BUDGET_DEFAULT_SEC)
+    deadline = started + budget
+    rss_channels = _yt_rss_channels(query)
+    rss_reserve = _YT_RSS_RESERVE_SEC if rss_channels and budget == _YT_BUDGET_DEFAULT_SEC else 0
+    search_deadline = deadline - rss_reserve
 
-    def _run_stage(fn, *a, **kw):
-        """백엔드 1개를 잔여 예산 하드 타임아웃으로 실행.
-
-        예산 검사가 단계 '사이'에만 있으면 개별 백엔드가 내부에서 걸릴 때
-        (예: DDG 내부 재시도, 소켓 무한 대기) 천장을 관통한다 — 워커 스레드 +
-        result(timeout)으로 벽시계 상한을 강제하고, 초과 시 스레드는 버린다."""
-        remain = _BUDGET_SEC - (_time.monotonic() - _t0)
-        if remain <= 0.5:
+    def _run_stage(stage, cutoff, fn, *args, **kwargs):
+        stage_started = _yt_time.monotonic()
+        if cutoff <= stage_started:
+            _yt_log(stage, "budget_skipped", stage_started)
             return []
-        _ex = _StageTPE(max_workers=1)
+        executor = ThreadPoolExecutor(max_workers=1)
         try:
-            return _ex.submit(fn, *a, **kw).result(timeout=remain) or []
+            future = executor.submit(fn, *args, **kwargs)
+            items = future.result(timeout=max(0, cutoff - _yt_time.monotonic())) or []
+        except FutureTimeout:
+            _yt_log(stage, "budget_timeout", stage_started)
+            return []
         except Exception:
+            _yt_log(stage, "stage_error", stage_started)
             return []
         finally:
-            _ex.shutdown(wait=False)
+            executor.shutdown(wait=False, cancel_futures=True)
+        _yt_log(stage, "none" if items else "empty", stage_started, count=len(items))
+        return items
 
     def _merge(new_items):
         for it in new_items:
@@ -1920,25 +1970,25 @@ def _fetch_youtube_cached(query: str, limit: int = 12, timelimit: str | None = N
                 all_items.append(it)
                 existing_ids.add(key)
 
-    # 0차: YouTube Data API (키 있으면 최우선 — HF 스크래핑 차단 대안)
-    _merge(_run_stage(_yt_search_api, query, limit, sort_by_date=sort_by_date))
-
-    # 1차: YouTube 검색 페이지 직접 파싱
-    if not _over_budget():
-        _merge(_run_stage(_yt_search_scrape, query, limit, sort_by_date=sort_by_date))
+    # 클릭에서 API와 HTML은 RSS에 배정한 시간을 사용하지 않는다.
+    _merge(_run_stage("api", search_deadline, _yt_search_api,
+                      query, limit, sort_by_date=sort_by_date))
+    _merge(_run_stage("html", search_deadline, _yt_search_scrape,
+                      query, limit, sort_by_date=sort_by_date))
 
     def _enough() -> bool:
         # 도메인 필터 후에도 limit 만큼 남으면 충분 → 느린 후속 단계 생략(표시 건수 보존).
         return len(_filter_by_domain(all_items, domain, title_key="title")) >= limit
 
-    # 2차: YouTube 채널 RSS — 1차(스크래핑)로 부족할 때만. RSS 가 ~2초로 가장 느려,
-    # 1차가 보통 limit 을 채우면 이 단계를 건너뛰어 영상 fetch 를 ~2.6s 단축한다.
-    if not _enough() and not _over_budget():
-        _merge(_run_stage(_yt_search_rss, query, limit))
-
-    # 3차: DDG videos — 여전히 부족할 때만 (다양한 플랫폼 + 최신 영상 보강)
-    if not _enough() and not _over_budget():
-        _merge(_run_stage(_yt_search_ddg, query, limit, timelimit=timelimit))
+    if not _enough():
+        if rss_channels:
+            rss_deadline = min(deadline, _yt_time.monotonic() + rss_reserve) if rss_reserve else deadline
+            _merge(_run_stage("rss", rss_deadline, _yt_search_rss, query, limit,
+                              deadline=rss_deadline, channels=rss_channels))
+        else:
+            _yt_log("rss", "no_matching_channel", _yt_time.monotonic())
+    if not _enough():
+        _merge(_run_stage("ddg", deadline, _yt_search_ddg, query, limit, timelimit=timelimit))
 
     if all_items:
         filtered = _filter_by_domain(all_items, domain, title_key="title")
@@ -1955,8 +2005,11 @@ def _fetch_youtube_cached(query: str, limit: int = 12, timelimit: str | None = N
                 except Exception:
                     return 0.0
             filtered.sort(key=_pub_ts, reverse=True)
-        return filtered[:limit]
+        result = filtered[:limit]
+        _yt_log("collection", "none", started, count=len(result))
+        return result
 
+    _yt_log("collection", "empty", started)
     return []
 
 
