@@ -1386,16 +1386,28 @@ def build_trend_for_query(query: str, symbol: str = "069500.KS"):
 # ── YouTube 검색: Data API → 검색 페이지 → 채널 RSS → DDG ────────────────
 import json as _json
 import time as _yt_time
+from contextvars import ContextVar, copy_context
+from uuid import uuid4
 from streamlit.logger import get_logger as _get_logger
 
 _YT_LOG = _get_logger(__name__)
+_YT_RUN_ID = ContextVar("youtube_collection_run_id", default=None)
 
 
-def _yt_log(stage, error, started, *, status=None, count=0):
+def _yt_log(stage, error, started, *, status=None, count=0, api_reason=None, rss_counts=None):
     # 외부 응답 및 예외 원문에는 쿼리나 인증 정보가 포함될 수 있다.
+    fields = []
+    if run_id := _YT_RUN_ID.get():
+        fields.append(f"run_id={run_id}")
+    if api_reason is not None:
+        fields.append(f"api_reason={api_reason}")
+    if rss_counts is not None:
+        parsed, considered, title_matched = rss_counts
+        fields.append(f"rss_parsed={parsed} rss_considered={considered} rss_title_matched={title_matched}")
     _YT_LOG.info(
-        "video_collection stage=%s error=%s http_status=%s elapsed_ms=%.0f count=%d",
+        "video_collection stage=%s error=%s http_status=%s elapsed_ms=%.0f count=%d%s",
         stage, error, status, (_yt_time.monotonic() - started) * 1000, count,
+        " " + " ".join(fields) if fields else "",
     )
 
 
@@ -1617,14 +1629,19 @@ def _yt_search_rss(query: str, limit: int, *, deadline: float | None = None,
             _yt_log("rss_http", "http_error", started, status=response.status_code)
             continue
         count_before = len(items)
+        parsed = considered = title_matched = 0
         try:
             feed = feedparser.parse(response.content)
-            for entry in feed.entries[:8]:
+            parsed = len(feed.entries)
+            entries = feed.entries[:8]
+            considered = len(entries)
+            for entry in entries:
                 title = entry.get("title", "")
                 title_words = set(re.findall(r"[가-힣]{2,}", title))
                 # 키워드 일치 체크를 완화: 채널이 3개 초과일 때만 필터링
                 if not query_words.intersection(title_words) and len(matched_channels) > 3:
                     continue
+                title_matched += 1
                 vid_url = entry.get("link", "")
                 vid_id = vid_url.split("watch?v=")[-1].split("&")[0] if "watch?v=" in vid_url else ""
                 if not vid_id:
@@ -1637,11 +1654,20 @@ def _yt_search_rss(query: str, limit: int, *, deadline: float | None = None,
                     except Exception:
                         pub_str = entry.get("published", "")[:19]
                 items.append(_yt_parse_item(vid_id, title, channel_name, pub_str, "", "", entry.get("summary", "")))
-            error = "invalid_feed" if feed.bozo else "none"
+            if feed.bozo:
+                error = "invalid_feed"
+            elif not parsed:
+                error = "empty_feed"
+            elif not title_matched:
+                error = "filtered_empty"
+            elif len(items) == count_before:
+                error = "missing_video_id"
+            else:
+                error = "none"
         except Exception:
             error = "invalid_feed"
         _yt_log("rss_http", error, started, status=response.status_code,
-                count=len(items) - count_before)
+                 count=len(items) - count_before, rss_counts=(parsed, considered, title_matched))
 
     items.sort(key=lambda v: v.get("published", ""), reverse=True)
     seen = set()
@@ -1742,6 +1768,40 @@ def _yt_search_ddg(query: str, limit: int, youtube_only: bool = False,
     return items
 
 
+_YT_API_REASONS = frozenset({
+    "API_KEY_INVALID", "API_KEY_SERVICE_BLOCKED", "API_KEY_IP_ADDRESS_BLOCKED",
+    "API_KEY_HTTP_REFERRER_BLOCKED", "SERVICE_DISABLED", "CONSUMER_INVALID",
+    "keyInvalid", "badRequest", "invalid", "invalidFilters", "incompatibleParameters",
+    "missingRequiredParameter", "unexpectedParameter", "failedPrecondition",
+    "invalidCredentials", "accessNotConfigured", "forbidden", "quotaExceeded",
+    "rateLimitExceeded",
+})
+
+
+def _yt_api_error_reason(response):
+    try:
+        payload = response.json()
+    except ValueError:
+        return "other"
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return "other"
+
+    for field in ("details", "errors"):
+        entries = error.get(field)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if field == "details" and entry.get("@type") != "type.googleapis.com/google.rpc.ErrorInfo":
+                continue
+            reason = entry.get("reason")
+            if isinstance(reason, str) and reason in _YT_API_REASONS:
+                return reason
+    return "other"
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def _yt_search_api(query: str, limit: int = 12, sort_by_date: bool = False) -> list[dict]:
     """YouTube Data API v3가 설정된 경우 영상 목록을 수집한다."""
@@ -1771,7 +1831,7 @@ def _yt_search_api(query: str, limit: int = 12, sort_by_date: bool = False) -> l
         _yt_log("api_http", "request_error", started)
         return []
     if r.status_code >= 400:
-        _yt_log("api_http", "http_error", started, status=r.status_code)
+        _yt_log("api_http", "http_error", started, status=r.status_code, api_reason=_yt_api_error_reason(r))
         return []
 
     try:
@@ -1922,6 +1982,14 @@ def fetch_youtube_search(query: str, limit: int = 12, timelimit: str | None = No
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _fetch_youtube_cached(query: str, limit: int = 12, timelimit: str | None = None) -> list[dict]:
+    token = _YT_RUN_ID.set(uuid4().hex)
+    try:
+        return _collect_youtube(query, limit, timelimit)
+    finally:
+        _YT_RUN_ID.reset(token)
+
+
+def _collect_youtube(query: str, limit: int, timelimit: str | None) -> list[dict]:
     """실제 수집: Data API(키) → YouTube 페이지 파싱 → RSS → DDG (4단계 병합).
 
     Args:
@@ -1948,7 +2016,7 @@ def _fetch_youtube_cached(query: str, limit: int = 12, timelimit: str | None = N
             return []
         executor = ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(fn, *args, **kwargs)
+            future = executor.submit(copy_context().run, fn, *args, **kwargs)
             items = future.result(timeout=max(0, cutoff - _yt_time.monotonic())) or []
         except FutureTimeout:
             _yt_log(stage, "budget_timeout", stage_started)

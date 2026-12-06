@@ -1,3 +1,5 @@
+import json
+import re
 import threading
 import time
 
@@ -164,5 +166,103 @@ def test_api_failure_and_empty_results_have_distinct_safe_logs(monkeypatch, stat
     assert len(events) == 1
     prefix = f"video_collection stage=api_http error={error} http_status={status} elapsed_ms="
     assert events[0].startswith(prefix)
-    assert events[0].endswith("count=0")
+    assert "count=0" in events[0]
     assert not any(value in events[0] for value in ("https:", "mock-secret", "private-query", "private-body"))
+
+
+@pytest.fixture
+def collection_events(monkeypatch):
+    events = []
+
+    class Logger:
+        def info(self, fmt, *args):
+            events.append(fmt % args)
+
+    monkeypatch.setattr(fetcher, "_YT_LOG", Logger())
+    return events
+
+
+@pytest.mark.parametrize(
+    ("detail", "reason"),
+    [
+        ({"details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                      "reason": "API_KEY_INVALID", "metadata": {"key": "mock-secret"}}]},
+         "API_KEY_INVALID"),
+        ({"errors": [{"reason": "invalidFilters"}]}, "invalidFilters"),
+        ({"errors": [{"reason": "private-body"}]}, "other"),
+    ],
+)
+def test_api_logs_only_allowlisted_reason(monkeypatch, collection_events, detail, reason):
+    response = requests.Response()
+    response.status_code = 400
+    response._content = json.dumps({"error": {"message": "private-body https://invalid.test", **detail}}).encode()
+    monkeypatch.setattr(fetcher, "HAS_YOUTUBE_API", True)
+    monkeypatch.setattr(fetcher, "YOUTUBE_API_KEY", "mock-secret")
+    monkeypatch.setattr(fetcher.requests, "get", lambda *args, **kwargs: response)
+
+    assert search_api("private-query") == []
+    assert len(collection_events) == 1
+    entry = collection_events[0]
+    assert f"api_reason={reason}" in entry
+    assert all(value not in entry for value in ("private-body", "https:", "mock-secret", "private-query"))
+
+
+def atom_feed(*entries):
+    items = "".join(
+        f'<entry><title>{title}</title><link rel="alternate" href="https://www.youtube.com/watch?v={vid}"/></entry>'
+        for vid, title in entries
+    )
+    return f'<feed xmlns="http://www.w3.org/2005/Atom">{items}</feed>'.encode()
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "category", "parsed", "matched", "count"),
+    [
+        (404, b"private-body", "http_error", None, None, 0),
+        (None, b"", "request_timeout", None, None, 0),
+        (200, atom_feed(), "empty_feed", 0, 0, 0),
+        (200, atom_feed(("unrelated", "교통")), "filtered_empty", 1, 0, 0),
+        (200, atom_feed(("relevant", "날씨"), ("unrelated", "교통")), "none", 2, 1, 1),
+    ],
+)
+def test_rss_reports_http_and_candidate_boundaries(
+    monkeypatch, collection_events, status, body, category, parsed, matched, count,
+):
+    def get(*args, **kwargs):
+        if status is None:
+            raise requests.Timeout("https://invalid.test/private-body")
+        response = requests.Response()
+        response.status_code = status
+        response._content = body
+        return response
+
+    monkeypatch.setattr(fetcher.requests, "get", get)
+    channels = [(str(i), "Public channel") for i in range(4)]
+    items = fetcher._yt_search_rss("날씨", limit=2, channels=channels)
+
+    assert [item["vid_id"] for item in items] == (["relevant"] if count else [])
+    assert len(collection_events) == 4
+    for event in collection_events:
+        assert f"error={category} http_status={status}" in event
+        assert f"count={count}" in event
+        assert "private-body" not in event and "https:" not in event
+        if parsed is not None:
+            assert f"rss_parsed={parsed} rss_considered={parsed} rss_title_matched={matched}" in event
+
+
+def test_collection_id_correlates_workers_without_reusing_ids(monkeypatch, collection_events):
+    response = requests.Response()
+    response.status_code = 404
+    monkeypatch.setattr(fetcher.requests, "get", lambda *args, **kwargs: response)
+    ids = []
+    for query in ("날씨 비공개", "뉴스 비공개"):
+        collection_events.clear()
+        assert fetcher.fetch_youtube_search(query, limit=1) == []
+        events = [event for event in collection_events if "stage=cache" not in event]
+        run_ids = {re.search(r"\brun_id=([0-9a-f]{32})\b", event).group(1) for event in events}
+        assert len(run_ids) == 1
+        assert any("stage=rss_http" in event for event in events)
+        assert any("stage=collection" in event for event in events)
+        assert all(query not in event for event in events)
+        ids.extend(run_ids)
+    assert ids[0] != ids[1]
