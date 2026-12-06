@@ -266,3 +266,49 @@ def test_collection_id_correlates_workers_without_reusing_ids(monkeypatch, colle
         assert all(query not in event for event in events)
         ids.extend(run_ids)
     assert ids[0] != ids[1]
+
+
+
+def test_empty_collection_preserves_other_menu_cache(monkeypatch):
+    calls = []
+    weather = video("weather", "오늘 날씨")
+
+    def search(query, *args, **kwargs):
+        calls.append(query)
+        return [weather] if query == "날씨" else []
+
+    monkeypatch.setattr(fetcher, "_yt_search_scrape", search)
+    monkeypatch.setattr(fetcher, "_yt_search_rss", lambda *args, **kwargs: [])
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
+    assert fetcher.fetch_youtube_search("교통", limit=1) == []
+    assert fetcher._fetch_youtube_cached("날씨", 1, None) == [weather]
+    assert calls == ["날씨", "교통"]
+
+
+def test_warm_success_is_available_after_cache_loss_and_outage(monkeypatch):
+    weather = video("weather", "오늘 날씨")
+    monkeypatch.setattr(fetcher, "_yt_search_scrape", lambda *args, **kwargs: [weather])
+    monkeypatch.setattr(fetcher, "_yt_search_rss", lambda *args, **kwargs: [])
+    fetcher.warm_youtube_search("날씨", limit=1, retries=1)
+    fetcher._fetch_youtube_cached.clear("날씨", 1, None)
+    monkeypatch.setattr(fetcher, "_yt_search_scrape", lambda *args, **kwargs: [])
+    assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
+    assert fetcher.get_youtube_stale_age_min("날씨", limit=1) == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "title"),
+    [("환율 유가 경제 분석 동향", "원달러 환율 전망"),
+     ("주식 시황 분석 코스피 나스닥 증시", "코스피 주식 시황")],
+)
+def test_economy_official_feeds_return_only_relevant_items(monkeypatch, query, title):
+    def get(url, **kwargs):
+        response = requests.Response()
+        official = url.endswith(("UCF8AeLlUbEpKju6v1H6p8Eg", "UClErHbdZKUnD1NyIUeQWvuQ"))
+        response.status_code = 200 if official else 404
+        response._content = atom_feed(("related", title), ("unrelated", "오늘 날씨"))
+        return response
+
+    monkeypatch.setattr(fetcher.requests, "get", get)
+    items = fetcher._yt_search_rss(query, 12)
+    assert [item["vid_id"] for item in items] == ["related"]

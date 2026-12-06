@@ -1579,8 +1579,8 @@ def _yt_rss_channels(query: str) -> list[tuple[str, str]]:
             ("UChlgI3UHCOnwUGzWzbJ3H5w", "YTN"),
         ],
         "경제": [
-            ("UC0MhDBzy_MuJVMfxQf0d5lg", "한국경제TV"),
-            ("UCTkbUcCVnMmBOhBDNUBaZXg", "머니투데이방송"),
+            ("UCF8AeLlUbEpKju6v1H6p8Eg", "한국경제TV"),
+            ("UClErHbdZKUnD1NyIUeQWvuQ", "머니투데이방송"),
             ("UCsU-I-vHLiaMfQ_5iBYLMoQ", "JTBC News"),
             ("UChlgI3UHCOnwUGzWzbJ3H5w", "YTN"),
         ],
@@ -1930,14 +1930,15 @@ def warm_youtube_search(query: str, limit: int = 12, timelimit: str | None = Non
             _YT_BUDGET_LOCAL.budget = _YT_BUDGET_WARM_SEC
             try:
                 r = _fetch_youtube_cached(query, limit, timelimit)
+                if r:
+                    _YT_LAST_GOOD[_key] = (_time.time(), list(r))
+                    _YT_EMPTY_COOLDOWN.pop(_key, None)
+                    return
+                _fetch_youtube_cached.clear(*_key)
             finally:
                 _YT_BUDGET_LOCAL.budget = _YT_BUDGET_DEFAULT_SEC
                 with _YT_INFLIGHT_LOCK:
                     _YT_INFLIGHT.discard(_key)
-            if r:
-                _YT_EMPTY_COOLDOWN.pop(_key, None)
-                return
-            _fetch_youtube_cached.clear()
         except Exception:
             with _YT_INFLIGHT_LOCK:
                 _YT_INFLIGHT.discard(_key)
@@ -1968,7 +1969,7 @@ def fetch_youtube_search(query: str, limit: int = 12, timelimit: str | None = No
     if not result:
         _YT_EMPTY_COOLDOWN[_key] = _time.monotonic()
         try:
-            _fetch_youtube_cached.clear()
+            _fetch_youtube_cached.clear(*_key)
         except Exception:
             pass
         _good = _YT_LAST_GOOD.get(_key)
