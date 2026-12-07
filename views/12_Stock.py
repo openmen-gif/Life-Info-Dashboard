@@ -578,12 +578,12 @@ with tab_expert:
 
         st.markdown("---")
         st.markdown("### 🎬 관련 영상")
-        from utils.expert_template import _render_paginated_videos, published_ts
+        from utils.expert_template import _render_paginated_videos, _show_empty_state, published_ts
         if data.get("youtube"):
             videos = sorted(data["youtube"], key=published_ts, reverse=True)
             _render_paginated_videos(videos, "yt_stock_expert")
         else:
-            st.info("관련 영상을 찾지 못했습니다.")
+            _show_empty_state("관련 영상을 찾지 못했습니다.")
 
         st.markdown("---")
 

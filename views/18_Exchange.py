@@ -337,7 +337,7 @@ with tab_expert:
 
         st.markdown("---")
         st.markdown("### 🎬 관련 영상")
-        from utils.expert_template import _render_video_card, published_ts
+        from utils.expert_template import _render_video_card, _show_empty_state, published_ts
         import math as _math
         if data.get("youtube"):
             videos = sorted(data["youtube"], key=published_ts, reverse=True)
@@ -370,7 +370,7 @@ with tab_expert:
                         st.rerun()
                 st.caption(f"페이지 {_cp + 1} / {_total_pages} (총 {len(videos)}건)")
         else:
-            st.info("관련 영상을 찾지 못했습니다.")
+            _show_empty_state("관련 영상을 찾지 못했습니다.")
 
         st.markdown("---")
         trend_records = []

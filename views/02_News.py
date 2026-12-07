@@ -56,16 +56,13 @@ for _ti, (tab, cat) in enumerate(zip(tabs, categories)):
             with col2:
                 st.link_button("읽기", item["link"], use_container_width=True)
 
-# ── 관련 영상 (지연 로드) ─────────────────────────────────────────────────
+# ── 관련 영상 (render_youtube_section 단일 게이트 — 이중 클릭 제거) ────────
 st.markdown("---")
 import datetime as _dt
 _today_n = _dt.datetime.now().strftime("%Y년 %m월 %d일")
 st.markdown(f"## 🎬 {_today_n} 최신 뉴스 영상")
-_yt_news = []
-if st.session_state.get("_news_yt") or st.button("🎬 뉴스 영상 불러오기", use_container_width=True):
-    st.session_state["_news_yt"] = True
-    from utils.expert_template import render_youtube_section
-    _yt_news = render_youtube_section("오늘 뉴스 시사 이슈 분석 속보", sort="latest")
+from utils.expert_template import render_youtube_section
+_yt_news = render_youtube_section("오늘 뉴스 시사 이슈 분석 속보", sort="latest")
 
 # ── 보고서 다운로드 (지연 로드) ────────────────────────────────────────────
 st.markdown("---")
