@@ -190,6 +190,14 @@ def _render_video_card(v: dict, show_desc: bool = False):
     thumbnail = v.get("thumbnail", "")
     if thumbnail:
         st.image(thumbnail, use_container_width=True)
+    elif v.get("platform") == "YouTube":
+        # Google News 리다이렉트 등으로 썸네일이 없을 때 클릭 가능한 YouTube 배지를 표시한다.
+        st.markdown(
+            "<div style='padding:10px 12px;border-radius:8px;background:rgba(255,0,0,0.08);"
+            "border:1px solid rgba(255,0,0,0.2);font-size:0.85rem;margin-bottom:6px;'>"
+            "▶️ YouTube 영상 (제목 클릭 시 이동)</div>",
+            unsafe_allow_html=True,
+        )
     st.markdown(f"**[{v['title']}]({v['url']})**")
 
     # Metadata line
@@ -339,6 +347,16 @@ def _youtube_section_fragment(query: str, limit: int, per_page: int,
     # Pagination (공통 헬퍼 사용 — 중첩 fragment)
     page_key = f"yt_page_{_qkey(query)}"
     _render_paginated_videos(videos_sorted, page_key, per_page)
+
+
+def _build_section_video_query(title: str, default_query: str) -> str:
+    """하단 고정 영상 섹션 쿼리 생성 시 제목과 첫 키워드 중복을 제거한다."""
+    clean_title = (title or "").strip()
+    tokens = (default_query or "").split()
+    first_tok = tokens[0] if tokens else ""
+    if first_tok and first_tok not in clean_title:
+        return f"{clean_title} {first_tok} 분석 동향".strip()
+    return f"{clean_title} 분석 동향".strip()
 
 
 def render_expert_page(
@@ -673,7 +691,7 @@ def render_expert_page(
     st.markdown("---")
     _sort_label = "최신" if youtube_sort == "latest" else "인기"
     st.markdown(f"## 🎬 {title} 관련 {_sort_label} 영상")
-    render_youtube_section(f"{title} {default_query.split()[0]} 분석 동향", sort=youtube_sort)
+    render_youtube_section(_build_section_video_query(title, default_query), sort=youtube_sort)
 
     # ── 외부 참고 링크 ────────────────────────────────────────────────────
     if external_links:

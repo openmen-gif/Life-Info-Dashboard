@@ -11,7 +11,8 @@ import requests
 from utils import data_fetcher as fetcher
 
 
-search_api = fetcher._yt_search_api.__wrapped__
+search_api = fetcher._yt_search_api
+search_google_rss = fetcher._yt_search_google_rss
 
 
 @pytest.fixture(autouse=True)
@@ -20,6 +21,7 @@ def isolated_collection(monkeypatch):
     monkeypatch.setattr(fetcher, "_YT_EMPTY_COOLDOWN", {})
     monkeypatch.setattr(fetcher, "_YT_LAST_GOOD", {})
     monkeypatch.setattr(fetcher, "_yt_search_api", lambda *args, **kwargs: [])
+    monkeypatch.setattr(fetcher, "_yt_search_google_rss", lambda *args, **kwargs: [])
     monkeypatch.setattr(fetcher, "_yt_search_ddg", lambda *args, **kwargs: [])
     yield
     fetcher._fetch_youtube_cached.clear()
@@ -407,3 +409,198 @@ def test_warm_retry_hits_success_added_during_retry_delay(monkeypatch):
     assert fetcher.get_youtube_stale_age_min("날씨", limit=1) is None
     assert fetcher.fetch_youtube_search("날씨", limit=1) == [weather]
     assert len(calls) == 2
+
+
+def test_extract_video_id_supports_direct_and_gnews_redirect_urls():
+    import base64
+
+    assert fetcher._yt_extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10") == "dQw4w9WgXcQ"
+    assert fetcher._yt_extract_video_id("https://youtu.be/AbCdEf12345?si=test") == "AbCdEf12345"
+    assert fetcher._yt_extract_video_id("https://www.youtube.com/shorts/XyZ98765432") == "XyZ98765432"
+
+    # 구형 Google News Base64 토큰 내장 YouTube URL 복호화
+    legacy_payload = b"\x08\x13\"4https://www.youtube.com/watch?v=LegacyVid01\xd2\x01\x00"
+    legacy_token = base64.urlsafe_b64encode(legacy_payload).decode("ascii").rstrip("=")
+    assert fetcher._yt_extract_video_id(
+        f"https://news.google.com/rss/articles/{legacy_token}?oc=5"
+    ) == "LegacyVid01"
+
+    # 암호화된 신형 Google News 리다이렉트 URL은 예외 없이 빈 문자열 반환
+    assert fetcher._yt_extract_video_id(
+        "https://news.google.com/rss/articles/CBMiVkFVX3lxTE1jazg1a21QZTgtN3l0?oc=5"
+    ) == ""
+
+
+def test_google_rss_parses_standard_cards_deduplicates_and_handles_redirects(monkeypatch):
+    rss_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>\xec\xbd\x94\xec\x8a\xa4\xed\x94\xbc \xec\x8b\x9c\xed\x99\xa9 \xeb\xb6\x84\xec\x84\x9d - YouTube</title>
+        <link>https://www.youtube.com/watch?v=VidDirect01</link>
+        <pubDate>Mon, 07 Dec 2026 04:11:12 GMT</pubDate>
+        <source url="https://www.youtube.com">YouTube</source>
+      </item>
+      <item>
+        <title>\xec\xbd\x94\xec\x8a\xa4\xed\x94\xbc \xec\x8b\x9c\xed\x99\xa9 \xeb\xb6\x84\xec\x84\x9d - YouTube</title>
+        <link>https://youtu.be/VidDirect01</link>
+        <pubDate>Mon, 07 Dec 2026 04:11:12 GMT</pubDate>
+        <source url="https://www.youtube.com">YouTube</source>
+      </item>
+      <item>
+        <title>\xec\x82\xbc\xec\x84\xb1\xec\xa0\x84\xec\x9e\x90 \xec\xa0\x84\xeb\xa7\x9d - YouTube</title>
+        <link>https://news.google.com/rss/articles/CBMiVkFVX3lxTE1jazg1a21QZTgtN3l0?oc=5</link>
+        <pubDate>Sun, 06 Dec 2026 09:00:00 GMT</pubDate>
+        <source url="https://www.youtube.com">YouTube</source>
+      </item>
+    </channel></rss>"""
+
+    def fake_get(url, *, headers, timeout):
+        assert "news.google.com/rss/search" in url
+        assert timeout > 0
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = rss_xml
+        return resp
+
+    monkeypatch.setattr(fetcher.requests, "get", fake_get)
+    items = search_google_rss("코스피 삼성전자", limit=5)
+
+    assert len(items) == 2
+    assert items[0]["vid_id"] == "VidDirect01"
+    assert items[0]["title"] == "코스피 시황 분석"
+    assert items[0]["url"] == "https://www.youtube.com/watch?v=VidDirect01"
+    assert items[0]["thumbnail"] == "https://img.youtube.com/vi/VidDirect01/mqdefault.jpg"
+    assert items[0]["published"] == "2026-12-07T04:11:12"
+    assert items[0]["platform"] == "YouTube"
+
+    assert items[1]["vid_id"] == ""
+    assert items[1]["title"] == "삼성전자 전망"
+    assert items[1]["url"].startswith("https://news.google.com/rss/articles/")
+    assert items[1]["thumbnail"] == ""
+    assert items[1]["published"] == "2026-12-06T09:00:00"
+    assert items[1]["platform"] == "YouTube"
+
+
+def test_google_rss_handles_timeout_and_http_errors_safely(monkeypatch):
+    def raise_timeout(*args, **kwargs):
+        raise requests.Timeout("timed out")
+
+    monkeypatch.setattr(fetcher.requests, "get", raise_timeout)
+    assert search_google_rss("건강 식단", limit=5) == []
+
+    resp_404 = requests.Response()
+    resp_404.status_code = 404
+    monkeypatch.setattr(fetcher.requests, "get", lambda *args, **kwargs: resp_404)
+    assert search_google_rss("건강 식단", limit=5) == []
+
+
+def test_keyless_free_query_and_non_rss_menu_use_google_rss_fallback(monkeypatch):
+    sample = [{
+        "vid_id": "FreeQuery01",
+        "title": "반려동물 건강 관리 가이드",
+        "url": "https://www.youtube.com/watch?v=FreeQuery01",
+        "embed_url": "https://www.youtube.com/embed/FreeQuery01",
+        "thumbnail": "https://img.youtube.com/vi/FreeQuery01/mqdefault.jpg",
+        "duration": "",
+        "uploader": "YouTube",
+        "published": "2026-12-07T10:00:00",
+        "view_count": "",
+        "description": "",
+        "platform": "YouTube",
+    }]
+    monkeypatch.setattr(fetcher, "HAS_YOUTUBE_API", False)
+    monkeypatch.setattr(fetcher, "_yt_search_api", fetcher._yt_search_api)
+    monkeypatch.setattr(fetcher, "_yt_search_scrape", lambda *args, **kwargs: [])
+    monkeypatch.setattr(fetcher, "_yt_search_google_rss", lambda *args, **kwargs: sample)
+
+    # 공식 RSS 매칭 채널이 0개인 메뉴/자유 검색어에서도 Google News RSS 폴백으로 반환
+    assert fetcher._yt_rss_channels("반려동물 건강 관리") == []
+    result = fetcher.fetch_youtube_search("반려동물 건강 관리", limit=4)
+    assert result == sample
+
+
+def test_rss_channels_exclude_permanent_404_channels():
+    broken_ids = {
+        "UCkinYTS9IHqOEwR1Ane-6UA",  # 구 SBS News (영구 404)
+        "UCsU-I-vHLiaMfQ_5iBYLMoQ",  # 구 JTBC News (영구 404)
+    }
+    for query in ("오늘 뉴스 속보", "서울 날씨 예보", "코스피 주식 경제 환율 부동산"):
+        channels = fetcher._yt_rss_channels(query)
+        assert channels, f"{query}에 대한 공식 RSS 채널이 비어 있음"
+        ids = {cid for cid, _ in channels}
+        assert ids.isdisjoint(broken_ids)
+
+
+def test_rss_partial_match_filter_accepts_compound_words_and_ranks_by_score(monkeypatch):
+    body = atom_feed(
+        ("single01", "부동산시장 주간 리포트"),
+        ("double02", "부동산 아파트 시세 급변"),
+        ("irrel003", "주말 프로야구 하이라이트"),
+    )
+
+    def fake_get(*args, **kwargs):
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = body
+        return resp
+
+    monkeypatch.setattr(fetcher.requests, "get", fake_get)
+    channels = [(f"ch{i}", f"CH{i}") for i in range(4)]
+    items = fetcher._yt_search_rss("부동산 아파트", limit=5, channels=channels)
+    assert [it["vid_id"] for it in items] == ["double02", "single01"]
+
+
+def test_api_empty_or_failed_result_is_not_cached_for_30_minutes(monkeypatch):
+    attempts = {"count": 0}
+
+    def fake_get(*args, **kwargs):
+        attempts["count"] += 1
+        resp = requests.Response()
+        if attempts["count"] == 1:
+            resp.status_code = 403
+            resp._content = json.dumps({"error": {"errors": [{"reason": "quotaExceeded"}]}}).encode()
+        else:
+            resp.status_code = 200
+            resp._content = json.dumps({
+                "items": [{
+                    "id": {"videoId": "Recovered01"},
+                    "snippet": {
+                        "title": "복구된 영상",
+                        "channelTitle": "테스트채널",
+                        "publishedAt": "2026-12-08T00:00:00Z",
+                        "description": "설명",
+                        "thumbnails": {"medium": {"url": "https://img.youtube.com/vi/Recovered01/mqdefault.jpg"}},
+                    },
+                }]
+            }).encode()
+        return resp
+
+    monkeypatch.setattr(fetcher, "HAS_YOUTUBE_API", True)
+    monkeypatch.setattr(fetcher, "YOUTUBE_API_KEY", "mock-key")
+    monkeypatch.setattr(fetcher.requests, "get", fake_get)
+
+    assert not hasattr(search_api, "clear")
+    assert search_api("코스피", limit=2) == []
+    recovered = search_api("코스피", limit=2)
+    assert [it["vid_id"] for it in recovered] == ["Recovered01"]
+    assert attempts["count"] == 2
+
+
+def test_ui_fixes_news_single_gate_and_section_query_dedup():
+    from pathlib import Path
+    from utils.expert_template import _build_section_video_query
+
+    root = Path(__file__).resolve().parents[1]
+    news_src = (root / "views" / "02_News.py").read_text(encoding="utf-8")
+    assert "뉴스 영상 불러오기" not in news_src
+    assert 'render_youtube_section("오늘 뉴스 시사 이슈 분석 속보", sort="latest")' in news_src
+
+    stock_src = (root / "views" / "12_Stock.py").read_text(encoding="utf-8")
+    fx_src = (root / "views" / "18_Exchange.py").read_text(encoding="utf-8")
+    assert '_show_empty_state("관련 영상을 찾지 못했습니다.")' in stock_src
+    assert '_show_empty_state("관련 영상을 찾지 못했습니다.")' in fx_src
+
+    assert _build_section_video_query("반려동물", "반려동물 케어") == "반려동물 분석 동향"
+    assert _build_section_video_query("보험/연금", "보험 연금 추천") == "보험/연금 분석 동향"
+    assert _build_section_video_query("정부정책", "정부 정책 지원금") == "정부정책 분석 동향"
+    assert _build_section_video_query("부동산", "국내 아파트 시세") == "부동산 국내 분석 동향"

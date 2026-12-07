@@ -1563,25 +1563,86 @@ def _yt_relative_to_date(text: str) -> str:
         return ""
 
 
+def _yt_extract_video_id(url: str) -> str:
+    """YouTube 직접 URL 또는 Google News 리다이렉트 URL에서 영상 ID를 추출한다."""
+    if not url:
+        return ""
+    import base64
+    import urllib.parse
+
+    candidates = [url]
+    # Google News RSS articles 토큰(구형 CBMi...)에 원본 URL이 Base64로 포함된 경우 디코딩 시도
+    gnews_match = re.search(r"news\.google\.com/(?:rss/)?articles/([A-Za-z0-9_-]+)", url)
+    if gnews_match:
+        token = gnews_match.group(1)
+        try:
+            padded = token + "=" * (-len(token) % 4)
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("latin-1", errors="ignore")
+            embedded = re.findall(
+                r"https?://(?:www\.|m\.)?(?:youtube\.com/[A-Za-z0-9_./?=&%-]+|youtu\.be/[A-Za-z0-9_./?=&%-]+)",
+                decoded,
+            )
+            candidates.extend(embedded)
+        except Exception:
+            pass
+
+    for raw in candidates:
+        try:
+            parsed = urllib.parse.urlparse(raw)
+        except Exception:
+            continue
+        host = (parsed.netloc or "").lower()
+        path = parsed.path or ""
+        if "youtu.be" in host:
+            seg = path.lstrip("/").split("/")[0]
+            if seg and re.fullmatch(r"[A-Za-z0-9_-]{6,}", seg):
+                return seg
+        if "youtube.com" in host:
+            qs = urllib.parse.parse_qs(parsed.query)
+            v_vals = qs.get("v")
+            if v_vals and re.fullmatch(r"[A-Za-z0-9_-]{6,}", v_vals[0]):
+                return v_vals[0]
+            m = re.match(r"^/(?:shorts|live|embed)/([A-Za-z0-9_-]{6,})", path)
+            if m:
+                return m.group(1)
+        # 쿼리 파라미터·본문 내 watch?v= / youtu.be/ 패턴 폴백
+        m = re.search(r"(?:watch\?[^#\s]*?v=|youtu\.be/|youtube\.com/(?:shorts|live|embed)/)([A-Za-z0-9_-]{6,})", raw)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _yt_parse_published(pub_raw: str) -> str:
+    """RFC822·ISO 등 다양한 게시시각 문자열을 ISO 포맷(YYYY-MM-DDTHH:MM:SS)으로 정규화한다."""
+    if not pub_raw:
+        return ""
+    try:
+        from dateutil import parser as _dp
+        return _dp.parse(pub_raw).strftime("%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        return str(pub_raw).strip()[:19]
+
+
 def _yt_rss_channels(query: str) -> list[tuple[str, str]]:
+    # HTTP 200 검증 완료된 공식 유튜브 RSS 채널만 유지(영구 404 SBS·JTBC 제거 및 교체)
     _YT_CHANNELS = {
         "뉴스": [
             ("UCcQTRi69dsVYHN3exePtZ1A", "KBS News"),
             ("UCF4Wxdo3inmxP-Y59wXDsFw", "MBC News"),
-            ("UCkinYTS9IHqOEwR1Ane-6UA", "SBS News"),
             ("UChlgI3UHCOnwUGzWzbJ3H5w", "YTN"),
-            ("UCsU-I-vHLiaMfQ_5iBYLMoQ", "JTBC News"),
+            ("UCG9aFJTZ-lMCHAiO1KJsirg", "MBN News"),
+            ("UCWlV3Lz_55UaX4JsMj-z__Q", "뉴스TVCHOSUN"),
         ],
         "날씨": [
             ("UCcQTRi69dsVYHN3exePtZ1A", "KBS News"),
             ("UCF4Wxdo3inmxP-Y59wXDsFw", "MBC News"),
-            ("UCkinYTS9IHqOEwR1Ane-6UA", "SBS News"),
             ("UChlgI3UHCOnwUGzWzbJ3H5w", "YTN"),
+            ("UCG9aFJTZ-lMCHAiO1KJsirg", "MBN News"),
         ],
         "경제": [
             ("UCF8AeLlUbEpKju6v1H6p8Eg", "한국경제TV"),
             ("UClErHbdZKUnD1NyIUeQWvuQ", "머니투데이방송"),
-            ("UCsU-I-vHLiaMfQ_5iBYLMoQ", "JTBC News"),
+            ("UC8Sv6O3Ux8ePVqorx8aOBMg", "이데일리TV"),
             ("UChlgI3UHCOnwUGzWzbJ3H5w", "YTN"),
         ],
     }
@@ -1601,14 +1662,23 @@ def _yt_rss_channels(query: str) -> list[tuple[str, str]]:
     return list(matched_channels)
 
 
+def _yt_rss_match_score(title: str, query_tokens: set[str]) -> int:
+    """검색어 토큰의 제목 부분일치 개수를 점수로 계산한다(복합어 탈락 방지)."""
+    if not title or not query_tokens:
+        return 0
+    title_lower = title.lower()
+    return sum(1 for tok in query_tokens if tok in title_lower)
+
+
 def _yt_search_rss(query: str, limit: int, *, deadline: float | None = None,
                    channels: list[tuple[str, str]] | None = None) -> list[dict]:
     """검색어와 일치하는 기존 채널의 공식 RSS에서 영상을 수집한다."""
     matched_channels = _yt_rss_channels(query) if channels is None else channels
     if deadline is None:
         deadline = _yt_time.monotonic() + _YT_BUDGET_WARM_SEC
-    items = []
-    query_words = set(re.findall(r"[가-힣]{2,}", query))
+    scored_items: list[tuple[int, str, dict]] = []
+    # 한글·영문/숫자 2자 이상 토큰 추출(완전일치 대신 부분일치 점수화)
+    query_tokens = {tok.lower() for tok in re.findall(r"[가-힣]{2,}|[A-Za-z0-9]{2,}", query)}
     for index, (channel_id, channel_name) in enumerate(matched_channels):
         started = _yt_time.monotonic()
         remaining = deadline - started
@@ -1628,7 +1698,7 @@ def _yt_search_rss(query: str, limit: int, *, deadline: float | None = None,
         if response.status_code != 200:
             _yt_log("rss_http", "http_error", started, status=response.status_code)
             continue
-        count_before = len(items)
+        count_before = len(scored_items)
         parsed = considered = title_matched = 0
         try:
             feed = feedparser.parse(response.content)
@@ -1637,41 +1707,192 @@ def _yt_search_rss(query: str, limit: int, *, deadline: float | None = None,
             considered = len(entries)
             for entry in entries:
                 title = entry.get("title", "")
-                title_words = set(re.findall(r"[가-힣]{2,}", title))
-                # 키워드 일치 체크를 완화: 채널이 3개 초과일 때만 필터링
-                if not query_words.intersection(title_words) and len(matched_channels) > 3:
+                score = _yt_rss_match_score(title, query_tokens)
+                # 다수 채널(4개 이상)일 때는 부분일치 1개 이상 요구, 소수 채널은 완화 폴백 허용
+                if score == 0 and len(matched_channels) > 3:
                     continue
                 title_matched += 1
                 vid_url = entry.get("link", "")
-                vid_id = vid_url.split("watch?v=")[-1].split("&")[0] if "watch?v=" in vid_url else ""
+                vid_id = _yt_extract_video_id(vid_url)
                 if not vid_id:
                     continue
-                pub_str = ""
-                if entry.get("published"):
-                    try:
-                        from dateutil import parser as _dp
-                        pub_str = _dp.parse(entry["published"]).strftime("%Y-%m-%dT%H:%M:%S")
-                    except Exception:
-                        pub_str = entry.get("published", "")[:19]
-                items.append(_yt_parse_item(vid_id, title, channel_name, pub_str, "", "", entry.get("summary", "")))
+                pub_str = _yt_parse_published(entry.get("published", ""))
+                item = _yt_parse_item(vid_id, title, channel_name, pub_str, "", "", entry.get("summary", ""))
+                scored_items.append((score, pub_str, item))
             if feed.bozo:
                 error = "invalid_feed"
             elif not parsed:
                 error = "empty_feed"
             elif not title_matched:
                 error = "filtered_empty"
-            elif len(items) == count_before:
+            elif len(scored_items) == count_before:
                 error = "missing_video_id"
             else:
                 error = "none"
         except Exception:
             error = "invalid_feed"
         _yt_log("rss_http", error, started, status=response.status_code,
-                 count=len(items) - count_before, rss_counts=(parsed, considered, title_matched))
+                 count=len(scored_items) - count_before, rss_counts=(parsed, considered, title_matched))
 
-    items.sort(key=lambda v: v.get("published", ""), reverse=True)
+    # 관련도 점수 우선, 동점이면 최신 게시시각 순으로 정렬
+    scored_items.sort(key=lambda row: (row[0], row[1]), reverse=True)
     seen = set()
-    return [it for it in items if not (it["vid_id"] in seen or seen.add(it["vid_id"]))][:limit]
+    result = []
+    for _, _, it in scored_items:
+        if it["vid_id"] not in seen:
+            seen.add(it["vid_id"])
+            result.append(it)
+            if len(result) >= limit:
+                break
+    return result
+
+
+def _yt_search_google_rss(query: str, limit: int, timelimit: str | None = None,
+                          *, deadline: float | None = None) -> list[dict]:
+    """Google News RSS(site:youtube.com) 무키 폴백으로 임의 검색어의 YouTube 영상을 수집한다."""
+    import urllib.parse
+
+    started = _yt_time.monotonic()
+    clean_query = (query or "").strip()
+    if not clean_query or limit <= 0:
+        return []
+
+    if deadline is None:
+        deadline = started + 6.0
+    remaining = deadline - started
+    if remaining <= 0:
+        _yt_log("google_rss_http", "budget_skipped", started)
+        return []
+
+    when_map = {"d": "7d", "w": "7d", "m": "30d", "3m": "90d", "6m": "180d", "y": "365d"}
+    when_val = when_map.get(timelimit, "30d") if timelimit else "30d"
+    # 기간 제한 검색이 0건이면 기간 제한 없이 1회 완화 재시도(여유 시간이 충분할 때만)
+    when_attempts = [when_val, None] if when_val else [None]
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+
+    items: list[dict] = []
+    seen_keys: set[str] = set()
+    seen_titles: set[str] = set()
+
+    for attempt_idx, when in enumerate(when_attempts):
+        attempt_started = _yt_time.monotonic()
+        rem = deadline - attempt_started
+        if rem <= 0.2:
+            break
+        timeout = min(5.0, rem)
+        q_expr = f"site:youtube.com {clean_query}"
+        if when:
+            q_expr = f"{q_expr} when:{when}"
+        rss_url = (
+            f"https://news.google.com/rss/search?q={urllib.parse.quote(q_expr)}"
+            "&hl=ko&gl=KR&ceid=KR:ko"
+        )
+        try:
+            resp = requests.get(rss_url, headers=headers, timeout=timeout)
+        except requests.Timeout:
+            _yt_log("google_rss_http", "request_timeout", attempt_started)
+            return items
+        except requests.RequestException:
+            _yt_log("google_rss_http", "request_error", attempt_started)
+            return items
+
+        if resp.status_code != 200:
+            _yt_log("google_rss_http", "http_error", attempt_started, status=resp.status_code)
+            return items
+
+        try:
+            feed = feedparser.parse(resp.content)
+            entries = getattr(feed, "entries", []) or []
+        except Exception:
+            _yt_log("google_rss_http", "invalid_feed", attempt_started, status=resp.status_code)
+            return items
+
+        before = len(items)
+        for entry in entries:
+            raw_title = _strip_html(entry.get("title", "")).strip()
+            title = re.sub(r"\s*[-–|]\s*YouTube\s*$", "", raw_title, flags=re.IGNORECASE).strip()
+            if not title:
+                continue
+            raw_url = (entry.get("link") or "").strip()
+            if not raw_url:
+                continue
+
+            # 직접 링크 또는 summary 내 YouTube URL에서 영상 ID 추출 시도
+            vid_id = _yt_extract_video_id(raw_url)
+            if not vid_id and entry.get("summary"):
+                vid_id = _yt_extract_video_id(str(entry.get("summary")))
+
+            if vid_id:
+                final_url = f"https://www.youtube.com/watch?v={vid_id}"
+                embed_url = f"https://www.youtube.com/embed/{vid_id}"
+                thumbnail = f"https://img.youtube.com/vi/{vid_id}/mqdefault.jpg"
+            else:
+                # Google News 리다이렉트 URL 등 ID 미추출 시에도 YouTube 출처 항목은 정상 카드로 유지
+                src_info = entry.get("source") or {}
+                src_href = str(src_info.get("href", "") if isinstance(src_info, dict) else "").lower()
+                src_title = str(src_info.get("title", "") if isinstance(src_info, dict) else "").lower()
+                url_lower = raw_url.lower()
+                is_yt_or_gnews = (
+                    "youtube.com" in url_lower
+                    or "youtu.be" in url_lower
+                    or "news.google.com" in url_lower
+                    or "youtube" in src_href
+                    or "youtube" in src_title
+                )
+                if not is_yt_or_gnews:
+                    continue
+                final_url = raw_url
+                embed_url = ""
+                thumbnail = ""
+
+            norm_title = re.sub(r"\s+", " ", title.lower())
+            dedup_key = vid_id or final_url
+            if dedup_key in seen_keys or norm_title in seen_titles:
+                continue
+            seen_keys.add(dedup_key)
+            seen_titles.add(norm_title)
+
+            pub_str = _yt_parse_published(entry.get("published", ""))
+            src_info = entry.get("source") or {}
+            uploader = (
+                src_info.get("title", "").strip()
+                if isinstance(src_info, dict) and src_info.get("title")
+                else "YouTube"
+            )
+            items.append({
+                "title": title,
+                "url": final_url,
+                "embed_url": embed_url,
+                "thumbnail": thumbnail,
+                "vid_id": vid_id,
+                "duration": "",
+                "uploader": uploader,
+                "published": pub_str,
+                "view_count": "",
+                "description": "",
+                "platform": "YouTube",
+            })
+            if len(items) >= limit:
+                break
+
+        added = len(items) - before
+        _yt_log(
+            "google_rss_http",
+            "none" if added else "empty",
+            attempt_started,
+            status=resp.status_code,
+            count=added,
+        )
+        if items or attempt_idx == len(when_attempts) - 1:
+            break
+
+    return items
 
 
 def _yt_search_ddg(query: str, limit: int, youtube_only: bool = False,
@@ -1802,7 +2023,8 @@ def _yt_api_error_reason(response):
     return "other"
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+# 상위 _fetch_youtube_cached 가 성공 결과만 30분 캐싱하므로 _yt_search_api 의
+# 단독 캐시를 제거해 일시 오류·빈 결과([])의 30분 캐시 오염을 차단한다.
 def _yt_search_api(query: str, limit: int = 12, sort_by_date: bool = False) -> list[dict]:
     """YouTube Data API v3가 설정된 경우 영상 목록을 수집한다."""
     started = _yt_time.monotonic()
@@ -2007,7 +2229,7 @@ def _fetch_youtube_cached(query: str, limit: int, timelimit: str | None, generat
 
 
 def _collect_youtube(query: str, limit: int, timelimit: str | None) -> list[dict]:
-    """실제 수집: Data API(키) → YouTube 페이지 파싱 → RSS → DDG (4단계 병합).
+    """실제 수집: Data API(키) → YouTube 페이지 파싱 → 공식 RSS → Google News RSS → DDG (5단계 병합).
 
     Args:
         timelimit: "d"/"w"/"m"/None — when set, YouTube search sorts by upload date.
@@ -2023,7 +2245,9 @@ def _collect_youtube(query: str, limit: int, timelimit: str | None) -> list[dict
     budget = getattr(_YT_BUDGET_LOCAL, "budget", _YT_BUDGET_DEFAULT_SEC)
     deadline = started + budget
     rss_channels = _yt_rss_channels(query)
-    rss_reserve = _YT_RSS_RESERVE_SEC if rss_channels and budget == _YT_BUDGET_DEFAULT_SEC else 0
+    # 대화형 클릭에서는 공식 RSS / Google News RSS 폴백 시간을 항상 예약해
+    # 앞 단계(API·HTML)가 지연돼도 무키 폴백이 실행될 수 있게 한다.
+    rss_reserve = _YT_RSS_RESERVE_SEC if budget == _YT_BUDGET_DEFAULT_SEC else 0
     search_deadline = deadline - rss_reserve
 
     def _run_stage(stage, cutoff, fn, *args, **kwargs):
@@ -2055,7 +2279,7 @@ def _collect_youtube(query: str, limit: int, timelimit: str | None) -> list[dict
                 all_items.append(it)
                 existing_ids.add(key)
 
-    # 클릭에서 API와 HTML은 RSS에 배정한 시간을 사용하지 않는다.
+    # 클릭에서 API와 HTML은 RSS/Google RSS 폴백에 배정한 시간을 사용하지 않는다.
     _merge(_run_stage("api", search_deadline, _yt_search_api,
                       query, limit, sort_by_date=sort_by_date))
     _merge(_run_stage("html", search_deadline, _yt_search_scrape,
@@ -2072,6 +2296,9 @@ def _collect_youtube(query: str, limit: int, timelimit: str | None) -> list[dict
                               deadline=rss_deadline, channels=rss_channels))
         else:
             _yt_log("rss", "no_matching_channel", _yt_time.monotonic())
+    if not _enough():
+        _merge(_run_stage("google_rss", deadline, _yt_search_google_rss,
+                          query, limit, timelimit=timelimit, deadline=deadline))
     if not _enough():
         _merge(_run_stage("ddg", deadline, _yt_search_ddg, query, limit, timelimit=timelimit))
 
