@@ -66,6 +66,7 @@ pages = {
     ],
     "🌍 글로벌": [
         st.Page("views/22_GlobalWar.py", title="해외 분쟁/전쟁", icon="🌍"),
+        st.Page("views/39_WorldMap.py", title="세계 지도", icon="🗺️"),
     ],
     "🛠️ 도구": [
         st.Page("views/04_Data_Collector.py", title="데이터 수집", icon="📊"),

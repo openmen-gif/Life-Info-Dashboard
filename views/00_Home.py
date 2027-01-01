@@ -170,6 +170,7 @@ _categories = [
     ]),
     ("🌍 글로벌", [
         ("views/22_GlobalWar.py", "해외 분쟁/전쟁", "🌍"),
+        ("views/39_WorldMap.py", "세계 지도", "🗺️"),
     ]),
     ("🛠️ 도구", [
         ("views/04_Data_Collector.py", "데이터 수집 (마스터 리포트)", "📊"),
