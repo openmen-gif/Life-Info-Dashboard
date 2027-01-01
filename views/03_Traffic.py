@@ -23,9 +23,6 @@ with c2:
 with c3:
     st.link_button("🚗 ITS 실시간 교통", "https://www.its.go.kr/", use_container_width=True)
 
-st.link_button("📷 전 세계 공개 교통 카메라 (Argos Atlas)", "https://argosatlas.com/", use_container_width=True)
-st.caption("해외 사이트이고 가입과 광고가 있을 수 있어요. 대부분은 영상이 아니라 주기적으로 바뀌는 사진이에요.")
-
 # ── Google Maps 한국 교통 ────────────────────────────────────────────
 st.markdown("---")
 st.markdown("### 🌐 전국 교통 지도")
