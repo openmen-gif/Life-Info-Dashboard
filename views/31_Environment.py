@@ -26,5 +26,7 @@ render_expert_page(
         ("😷 에어코리아", "https://www.airkorea.or.kr/"),
         ("🌡️ 기후정보포털", "https://www.climate.go.kr/"),
         ("🌱 환경부", "https://www.me.go.kr/"),
+        ("⚡ 전 세계 전력망 지도 (OpenInfraMap)", "https://openinframap.org/"),
+        ("🌊 전 세계 어선·선박 지도 (Global Fishing Watch)", "https://globalfishingwatch.org/map"),
     ],
 )
